@@ -50,8 +50,8 @@ function getDistanceKm(
   const a =
     Math.sin(dLat / 2) ** 2 +
     Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) ** 2;
+    Math.cos((lat2 * Math.PI) / 180) *
+    Math.sin(dLon / 2) ** 2;
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
@@ -261,8 +261,13 @@ const Emergency = () => {
   const lastOsmCoordsRef = useRef<{ lat: number; lng: number } | null>(null);
 
   useEffect(() => {
-    if (!location) return;
+    if (!location) {
+      setOsmHospitals([]);
+      return;
+    }
     const { lat, lng } = location;
+    let cancelled = false;
+    let activeController: AbortController | null = null;
 
     // Avoid refetching Overpass API if user hasn't moved more than 1 km
     if (lastOsmCoordsRef.current) {
@@ -279,38 +284,126 @@ const Emergency = () => {
     const fetchOSMHospitals = async () => {
       setLoadingHospitals(true);
       const query = `
-        [out:json];
+        [out:json][timeout:10];
         (
-          node["amenity"="hospital"](around:10000,${lat},${lng});
-          node["amenity"="clinic"](around:10000,${lat},${lng});
-          node["amenity"="pharmacy"](around:10000,${lat},${lng});
+          nwr["amenity"="hospital"](around:10000,${lat},${lng});
+          nwr["amenity"="clinic"](around:10000,${lat},${lng});
+          nwr["amenity"="pharmacy"](around:10000,${lat},${lng});
         );
-        out body;
+        out center;
       `;
-      try {
-        const res = await fetch(`https://overpass-api.de/api/interpreter`, {
-          method: "POST",
-          body: query,
-        });
-        const data = await res.json();
-        const formatted = (data.elements || []).map((el: any) => ({
-          id: `osm-${el.id}`,
-          name: el.tags.name || el.tags.amenity || "Medical Center",
-          address: el.tags["addr:street"] || "",
-          city: el.tags["addr:city"] || "",
-          phone: el.tags.phone || "",
-          latitude: Number(el.lat),
-          longitude: Number(el.lon),
-          distance: 0,
-          type: el.tags.amenity as any,
-        }));
-        setOsmHospitals(formatted);
-      } catch (e) {
-        console.error("[Emergency] OSM fetch error:", e);
+
+      const OVERPASS_ENDPOINTS = [
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+      ];
+
+      let success = false;
+
+      for (const endpoint of OVERPASS_ENDPOINTS) {
+        if (cancelled) return;
+
+        const controller = new AbortController();
+        activeController = controller;
+        const timeoutId = setTimeout(() => controller.abort(), 10000);
+
+        try {
+          const res = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body: `data=${encodeURIComponent(query)}`,
+            signal: controller.signal,
+          });
+
+          clearTimeout(timeoutId);
+
+          if (!res.ok) {
+            throw new Error(`HTTP error ${res.status}: ${res.statusText}`);
+          }
+
+          const text = await res.text();
+          const trimmed = text.trim();
+          if (!trimmed.startsWith("{")) {
+            throw new Error(`Invalid non-JSON response from ${endpoint}`);
+          }
+
+          const data = JSON.parse(trimmed);
+          if (!Array.isArray(data.elements)) {
+            throw new Error(`Missing elements array in response from ${endpoint}`);
+          }
+
+          const seenKeys = new Set<string>();
+          const formatted: NearbyHospital[] = [];
+
+          for (const el of data.elements) {
+            const rawLat = el.lat ?? el.center?.lat;
+            const rawLon = el.lon ?? el.center?.lon;
+
+            if (rawLat == null || rawLon == null) {
+              continue;
+            }
+
+            const elLat = Number(rawLat);
+            const elLon = Number(rawLon);
+
+            if (!Number.isFinite(elLat) || !Number.isFinite(elLon)) {
+              continue;
+            }
+
+            const rawName = el.tags?.name || el.tags?.amenity || "Medical Center";
+            const normName = rawName.trim().toLowerCase();
+            const coordKey = `${elLat.toFixed(3)}_${elLon.toFixed(3)}`;
+            const idKey = `osm-${el.id}`;
+            const dedupKey = el.tags?.name ? `${normName}_${coordKey}` : idKey;
+
+            if (seenKeys.has(dedupKey) || seenKeys.has(idKey)) {
+              continue;
+            }
+            seenKeys.add(dedupKey);
+            seenKeys.add(idKey);
+
+            formatted.push({
+              id: idKey,
+              name: rawName,
+              address: el.tags?.["addr:street"] || "",
+              city: el.tags?.["addr:city"] || "",
+              phone: el.tags?.phone || "",
+              latitude: elLat,
+              longitude: elLon,
+              distance: 0,
+              type: el.tags?.amenity as any,
+            });
+          }
+
+          if (!cancelled) {
+            setOsmHospitals(formatted);
+            success = true;
+          }
+          break;
+        } catch (e: any) {
+          clearTimeout(timeoutId);
+          if (cancelled) return;
+          console.warn(`[Emergency] Overpass endpoint ${endpoint} failed:`, e?.message || e);
+        }
       }
-      setLoadingHospitals(false);
+
+      if (!cancelled) {
+        if (!success) {
+          setOsmHospitals([]);
+          console.error("[Emergency] All Overpass endpoints failed to return OSM facilities.");
+        }
+        setLoadingHospitals(false);
+      }
     };
     fetchOSMHospitals();
+
+    return () => {
+      cancelled = true;
+      activeController?.abort();
+    };
   }, [location?.lat, location?.lng]);
 
   // ── Combine & sort by distance ─────────────────────────────────────────────
@@ -323,11 +416,11 @@ const Emergency = () => {
         distance:
           h.latitude && h.longitude
             ? getDistanceKm(
-                location.lat,
-                location.lng,
-                Number(h.latitude),
-                Number(h.longitude)
-              )
+              location.lat,
+              location.lng,
+              Number(h.latitude),
+              Number(h.longitude)
+            )
             : 0,
       }));
       allHospitals.sort((a, b) => a.distance - b.distance);
@@ -629,11 +722,10 @@ const Emergency = () => {
               {hospitals.map((hospital) => (
                 <Card
                   key={hospital.id}
-                  className={`cursor-pointer transition-all ${
-                    selectedHospital === hospital.id
+                  className={`cursor-pointer transition-all ${selectedHospital === hospital.id
                       ? "ring-2 ring-destructive border-destructive"
                       : "hover:shadow-md"
-                  }`}
+                    }`}
                   onClick={() => handleHospitalCardClick(hospital.id)}
                 >
                   <CardContent className="pt-4 pb-4">
@@ -700,8 +792,8 @@ const Emergency = () => {
               {sending
                 ? "Sending Alert..."
                 : isOsmHospital
-                ? "Alert Unavailable for External Facility"
-                : "Send Emergency Alert"}
+                  ? "Alert Unavailable for External Facility"
+                  : "Send Emergency Alert"}
             </Button>
           </div>
         </div>
